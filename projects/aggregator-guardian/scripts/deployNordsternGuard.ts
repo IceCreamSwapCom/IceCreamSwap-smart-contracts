@@ -13,8 +13,8 @@ const DEPLOYMENT_PROXY = "0x4e59b44847b379578588920cA78FbF26c0B4956C"; // https:
 // Guard in calldata). A salt belongs to one bytecode: the same salts are in
 // AggregatorExecutorContracts/scripts/deploy-guard.js, which says how to mine new ones.
 const SALTS: Record<string, string> = {
-  NordsternGuard: "0xb219d501331073810f88a7efc3d1c1faf383d6313c55a2c1e2b4877068dbd9e0", // 0x00000000f660bcA1D9777747DD230A6a1a8b97de
-  NordsternGuardLegacy: "0xccb2ff0c683666e1260c2441b95c1acc310edd77021b7cae8f6c85a5e9ec7f24", // 0x000000000c8283AFF7B4A225dcF1392907281544
+  NordsternGuard: "0x278c001666d6c0b886cf50c73881f2e0251c0c52fd5cdcc81080cb5a7bfbdf25", // 0x00000000d77978b8956d65aEcCE700E42511b574
+  NordsternGuardLegacy: "0x5b8943c431ac02146241c8934103ad338f35989a3751ce2ab02151a972cb7679", // 0x000000002c82202dDFcA78427C2af973B70b0802
 };
 
 async function main() {

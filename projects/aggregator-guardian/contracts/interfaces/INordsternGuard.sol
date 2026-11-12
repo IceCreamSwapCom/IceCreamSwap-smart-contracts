@@ -23,4 +23,6 @@ interface INordsternGuard {
     error Expired();
     error InsufficientOutput(uint256 amountOut, uint256 minAmountOut);
     error InsufficientAllowance();
+    /// @notice A lazy mode swap of the same payer, executor and token is already running.
+    error LimitInUse();
 }

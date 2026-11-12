@@ -27,7 +27,9 @@ pragma solidity 0.8.26;
 ///  3. With `minAmountOut > 0` the recipient's `tokenOut` balance grows by at least that much, or
 ///     everything reverts, whatever the executor did.
 ///  4. The spending limit the executor gets in lazy mode lives in transient storage, is keyed by
-///     (executor, owner, token) and is cleared before swap() returns.
+///     (executor, owner, token) and is cleared before swap() returns. While it is open nobody can
+///     replace it (a second swap under the same key reverts), and without an open limit
+///     transferFrom() moves nothing, not even a zero amount.
 ///
 /// swap() calldata, packed:
 ///
@@ -76,6 +78,7 @@ contract NordsternGuardAnalysis {
     error Expired();
     error InsufficientOutput(uint256 amountOut, uint256 minAmountOut);
     error InsufficientAllowance();
+    error LimitInUse();
 
     uint256 private constant FLAG_FUNDING_MASK = 0x03; // 1 = push, 2 = lazy
     uint256 private constant FLAG_FORWARDER = 0x04;
@@ -86,9 +89,13 @@ contract NordsternGuardAnalysis {
     uint256 private constant SEL_TRANSFER_FROM_4 = 0x15dacbea; // transferFrom(address,address,address,uint256), as on AllowanceHolder
     uint256 private constant SEL_EXECUTE = 0xfe0d94c1; // execute(uint256), the executor's entry point
 
-    // Top bit of a stored spending limit: the tokens move through a forwarder, whose address is in
-    // the next transient slot.
+    // A stored spending limit: the amount left in the low 254 bits and two marks above it.
+    // LIMIT_OPEN is set for as long as the swap runs, so an open limit is never a zero word, even
+    // when it is spent. VIA_FORWARDER: the tokens move through a forwarder, whose address is in the
+    // next transient slot.
     uint256 private constant VIA_FORWARDER = 1 << 255;
+    uint256 private constant LIMIT_OPEN = 1 << 254;
+    uint256 private constant LIMIT_MASK = (1 << 254) - 1;
 
     // Everything runs in the fallback: the calldata is packed, not ABI encoded, and a second
     // external function would only add a dispatch step. INordsternGuard carries the typed
@@ -180,11 +187,19 @@ contract NordsternGuardAnalysis {
                     case 2 {
                         // lazy: a spending limit for this executor, on this payer's tokenIn
                         slot := limitSlot(executor, payer, tokenIn)
-                        amountIn := and(amountIn, not(VIA_FORWARDER))
+                        // A limit under this key is open: a swap of the same payer, executor and
+                        // token is running further up. Writing over it, and closing it when this
+                        // swap returns, would let any forwarder that names that payer take the
+                        // running swap's limit away from it.
+                        if tload(slot) {
+                            mstore(0x00, 0xa2727dd900000000000000000000000000000000000000000000000000000000) // LimitInUse()
+                            revert(0x00, 0x04)
+                        }
+                        amountIn := and(amountIn, LIMIT_MASK)
                         switch and(flags, FLAG_FORWARDER)
-                        case 0 { tstore(slot, amountIn) }
+                        case 0 { tstore(slot, or(amountIn, LIMIT_OPEN)) }
                         default {
-                            tstore(slot, or(amountIn, VIA_FORWARDER))
+                            tstore(slot, or(amountIn, or(LIMIT_OPEN, VIA_FORWARDER)))
                             tstore(add(slot, 1), caller())
                         }
                     }
@@ -212,7 +227,7 @@ contract NordsternGuardAnalysis {
                 if slot {
                     // Close the spending limit. How much of it was taken matters to one check
                     // only, below: a swap whose input and output are the same token.
-                    if eq(tokenIn, tokenOut) { amountIn := sub(amountIn, and(tload(slot), not(VIA_FORWARDER))) }
+                    if eq(tokenIn, tokenOut) { amountIn := sub(amountIn, and(tload(slot), LIMIT_MASK)) }
                     tstore(slot, 0)
                 }
 
@@ -254,15 +269,17 @@ contract NordsternGuardAnalysis {
 
                 let slot := limitSlot(caller(), owner, token)
                 let limit := tload(slot)
-                let viaForwarder := and(limit, VIA_FORWARDER)
-                limit := and(limit, not(VIA_FORWARDER))
-                if or(callvalue(), gt(amount, limit)) {
+                let marks := and(limit, not(LIMIT_MASK))
+                limit := and(limit, LIMIT_MASK)
+                // No marks: no swap of this owner is running with the caller as its executor, and
+                // then nothing is called at all, whatever the amount.
+                if or(callvalue(), or(iszero(marks), gt(amount, limit))) {
                     mstore(0x00, 0x13be252b00000000000000000000000000000000000000000000000000000000) // InsufficientAllowance()
                     revert(0x00, 0x04)
                 }
-                tstore(slot, or(sub(limit, amount), viaForwarder))
+                tstore(slot, or(sub(limit, amount), marks))
 
-                switch viaForwarder
+                switch and(marks, VIA_FORWARDER)
                 case 0 { erc20TransferFrom(token, owner, to, amount) }
                 default { forwarderTransferFrom(tload(add(slot, 1)), token, owner, to, amount) }
 
