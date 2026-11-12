@@ -32,9 +32,11 @@ pragma solidity 0.8.26;
 ///   36      16    minAmountOut. 0 skips the Guard's output check (for callers that check it
 ///                 themselves, like a Settler); amountOut is then what the executor reports.
 ///   52      1     flags, see FLAG_*
-///   53      2     id, a tracking tag that only goes into the event
-///   55      20    executor
-///   75      4     deadline (unix seconds), only when FLAG_DEADLINE is set
+///   53      8     id of the quote this swap executes. It only goes into the log, where the
+///                 volume tracker uses it to find the request with everything else about the
+///                 swap. Leading zero bytes are cheap calldata, so a short id costs little.
+///   61      20    executor
+///   81      4     deadline (unix seconds), only when FLAG_DEADLINE is set
 ///   then          executor payload, forwarded verbatim. It starts with the executor's address
 ///                 table, whose first entries the Guard reads too:
 ///                   count(1) | recipient | tokenOut | tokenIn | firstReceiver | ...
@@ -57,14 +59,14 @@ pragma solidity 0.8.26;
 /// the last 20 bytes of calldata) that was given the Guard as operator. The payer is that sender
 /// and tokens move through `msg.sender.transferFrom(token, owner, recipient, amount)`.
 contract NordsternGuard {
-    /// @dev Logged without ABI encoding to keep it cheap, as LOG1 with topic0 = TRADE_TOPIC and
-    ///      95 bytes of data:
-    ///        id(2) | flags(1) | recipient(20) | tokenIn(20) | tokenOut(20) | amountIn(16) | amountOut(16)
-    ///      amountIn is what was actually taken in lazy mode. amountOut is the measured balance
-    ///      change of the recipient, or, when minAmountOut was 0, the figure the executor
-    ///      reported (unverified). Amounts above uint128 are truncated in the event only.
-    ///      TRADE_TOPIC = keccak256("NordsternTrade")
-    ///                  = 0xed72b82ab76be3b1ddd0e28432fcfd562a54c85c41725befe662bdf0c729bb3b
+    /// @dev A swap logs one word and no topic (LOG0), the cheapest log there is. It is the only
+    ///      log the Guard ever writes, so its address identifies it:
+    ///        zero(8) | id(8) | amountOut(16)       i.e. (id << 128) | uint128(amountOut)
+    ///      amountOut is the measured balance change of the recipient, or, when minAmountOut was
+    ///      0, the figure the executor reported (unverified). An amount above uint128 is
+    ///      truncated in the log only. Tokens, amountIn, recipient and the rest are not logged:
+    ///      whoever built the swap knows them by its id.
+    ///      As an ABI event: `event Trade(uint256 idAndAmountOut) anonymous`.
     error Expired();
     error InsufficientOutput(uint256 amountOut, uint256 minAmountOut);
     error InsufficientAllowance();
@@ -136,17 +138,17 @@ contract NordsternGuard {
             // ---------------------------------------------------------------------------------
             if eq(selector, SEL_SWAP) {
                 let amountIn := calldataload(4)
-                let head := calldataload(36) // minAmountOut(16) | flags(1) | id(2) | ...
+                let head := calldataload(36) // minAmountOut(16) | flags(1) | id(8) | ...
                 let minOut := shr(128, head)
                 let flags := byte(16, head)
-                let executor := shr(96, calldataload(55))
-                let payload := 75
+                let executor := shr(96, calldataload(61))
+                let payload := 81
                 if and(flags, FLAG_DEADLINE) {
-                    if gt(timestamp(), shr(224, calldataload(75))) {
+                    if gt(timestamp(), shr(224, calldataload(81))) {
                         mstore(0x00, 0x203d82d800000000000000000000000000000000000000000000000000000000) // Expired()
                         revert(0x00, 0x04)
                     }
-                    payload := 79
+                    payload := 85
                 }
                 let recipient := shr(96, calldataload(add(payload, 1)))
                 let tokenOut := shr(96, calldataload(add(payload, 21)))
@@ -201,10 +203,10 @@ contract NordsternGuard {
                 }
 
                 if slot {
-                    // Close the spending limit and learn how much was actually taken.
-                    let rest := and(tload(slot), not(VIA_FORWARDER))
+                    // Close the spending limit. How much of it was taken matters to one check
+                    // only, below: a swap whose input and output are the same token.
+                    if eq(tokenIn, tokenOut) { amountIn := sub(amountIn, and(tload(slot), not(VIA_FORWARDER))) }
                     tstore(slot, 0)
-                    amountIn := sub(amountIn, rest)
                 }
 
                 if minOut {
@@ -223,16 +225,9 @@ contract NordsternGuard {
                 }
 
                 if iszero(and(flags, FLAG_NO_EVENT)) {
-                    // id(2) flags(1) recipient(20) tokenIn(20) tokenOut(20) amountIn(16) amountOut(16).
-                    // Written back to front: each mstore's left padding lands on bytes the next
-                    // field overwrites, which also truncates the amounts to 16 bytes.
-                    mstore(63, amountOut) // bytes 79..94
-                    mstore(47, amountIn) // bytes 63..78
-                    mstore(31, tokenOut) // bytes 43..62
-                    mstore(11, tokenIn) // bytes 23..42
-                    // bytes 0..31: id, flags, recipient and the first 9 bytes of tokenIn again
-                    mstore(0, or(or(shl(240, shr(104, head)), shl(232, flags)), or(shl(72, recipient), shr(88, tokenIn))))
-                    log1(0, 95, 0xed72b82ab76be3b1ddd0e28432fcfd562a54c85c41725befe662bdf0c729bb3b)
+                    // (id << 128) | uint128(amountOut)
+                    mstore(0x00, or(shl(128, and(shr(56, head), 0xffffffffffffffff)), and(amountOut, 0xffffffffffffffffffffffffffffffff)))
+                    log0(0x00, 0x20)
                 }
 
                 mstore(0x00, amountOut)

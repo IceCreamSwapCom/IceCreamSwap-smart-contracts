@@ -9,14 +9,22 @@ import { getChainConfig } from "@icecreamswap/common";
 import { existsSync, mkdirSync, writeFileSync } from "fs";
 
 const DEPLOYMENT_PROXY = "0x4e59b44847b379578588920cA78FbF26c0B4956C"; // https://github.com/Arachnid/deterministic-deployment-proxy
-const SALT = "0x" + "00".repeat(32);
+// Mined so that the addresses start with four zero bytes (cheaper wherever a wrapper names the
+// Guard in calldata). A salt belongs to one bytecode: the same salts are in
+// AggregatorExecutorContracts/scripts/deploy-guard.js, which says how to mine new ones.
+const SALTS: Record<string, string> = {
+  NordsternGuard: "0xb219d501331073810f88a7efc3d1c1faf383d6313c55a2c1e2b4877068dbd9e0", // 0x00000000f660bcA1D9777747DD230A6a1a8b97de
+  NordsternGuardLegacy: "0xccb2ff0c683666e1260c2441b95c1acc310edd77021b7cae8f6c85a5e9ec7f24", // 0x000000000c8283AFF7B4A225dcF1392907281544
+};
 
 async function main() {
   const { chainName } = await getChainConfig();
   const name = process.env.LEGACY ? "NordsternGuardLegacy" : "NordsternGuard";
   const artifact = await artifacts.readArtifact(name);
+  const SALT = SALTS[name];
   const address = ethers.getCreate2Address(DEPLOYMENT_PROXY, SALT, ethers.keccak256(artifact.bytecode));
   console.log(`${name} on ${chainName}: ${address}`);
+  if (!address.startsWith("0x00000000")) throw new Error("the Guard's bytecode is not the one its salt was mined for: sources or compiler settings differ from AggregatorExecutorContracts");
 
   const existing = await ethers.provider.getCode(address);
   if (existing !== "0x") {

@@ -15,6 +15,11 @@ interface INordsternGuard {
     ///         `owner` started in lazy mode has one. Same signature as 0x AllowanceHolder.
     function transferFrom(address token, address owner, address recipient, uint256 amount) external returns (bool);
 
+    /// @notice Logged once per swap, without a topic: (id << 128) | uint128(amountOut). The id is
+    ///         the 8 byte tag from the calldata. Everything else about the swap is known to
+    ///         whoever built it and is not logged.
+    event Trade(uint256 idAndAmountOut) anonymous;
+
     error Expired();
     error InsufficientOutput(uint256 amountOut, uint256 minAmountOut);
     error InsufficientAllowance();
