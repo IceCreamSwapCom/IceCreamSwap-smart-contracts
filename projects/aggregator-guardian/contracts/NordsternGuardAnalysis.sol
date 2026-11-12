@@ -45,6 +45,7 @@ pragma solidity 0.8.26;
 ///                 swap. Leading zero bytes are cheap calldata, so a short id costs little.
 ///   61      20    executor
 ///   81      4     deadline (unix seconds), only when FLAG_DEADLINE is set
+///   then    2     payer offset, only when FLAG_PAYER is set: see below
 ///   then          executor payload, forwarded verbatim. It starts with the executor's address
 ///                 table, whose first entries the Guard reads too:
 ///                   count(1) | recipient | tokenOut | tokenIn | firstReceiver | ...
@@ -63,6 +64,11 @@ pragma solidity 0.8.26;
 ///             transferFrom(token, owner, recipient, amount) on the Guard. Same signature as 0x
 ///             AllowanceHolder, so the executor uses one code path for both. This is what lets a
 ///             Uniswap V3 style pool be paid inside its callback, straight from the user.
+/// FLAG_PAYER: a route that lets a pool take its input from the payer has to name the payer to
+/// the executor, and whoever built the calldata may not know who will call. With this flag the
+/// Guard writes the payer's address over the 20 bytes at the given offset of the payload it hands
+/// to the executor (an address table entry the builder left empty), so the same calldata works
+/// for any caller. The Guard itself reads the payload as it was sent.
 /// FLAG_FORWARDER: the caller is an AllowanceHolder style forwarder (ERC-2771: the real sender is
 /// the last 20 bytes of calldata) that was given the Guard as operator. The payer is that sender
 /// and tokens move through `msg.sender.transferFrom(token, owner, recipient, amount)`.
@@ -84,6 +90,7 @@ contract NordsternGuardAnalysis {
     uint256 private constant FLAG_FORWARDER = 0x04;
     uint256 private constant FLAG_DEADLINE = 0x08;
     uint256 private constant FLAG_NO_EVENT = 0x10;
+    uint256 private constant FLAG_PAYER = 0x20;
 
     uint256 private constant SEL_SWAP = 0x94b918de; // swap(uint256)
     uint256 private constant SEL_TRANSFER_FROM_4 = 0x15dacbea; // transferFrom(address,address,address,uint256), as on AllowanceHolder
@@ -164,6 +171,8 @@ contract NordsternGuardAnalysis {
                     }
                     payload := 85
                 }
+                // the two bytes of the payer offset, when there are any
+                payload := add(payload, shr(4, and(flags, FLAG_PAYER)))
                 let recipient := shr(96, calldataload(add(payload, 1)))
                 let tokenOut := shr(96, calldataload(add(payload, 21)))
                 let tokenIn := shr(96, calldataload(add(payload, 41)))
@@ -214,6 +223,12 @@ contract NordsternGuardAnalysis {
                     mstore(0x80, shl(224, SEL_EXECUTE))
                     mstore(0x84, amountIn)
                     calldatacopy(0xa4, payload, size)
+                    if and(flags, FLAG_PAYER) {
+                        // The word that ends with the 20 bytes at the payload's offset: keep its
+                        // first 12 bytes, which belong to whatever comes before.
+                        let at := add(0x98, shr(240, calldataload(sub(payload, 2))))
+                        mstore(at, or(and(mload(at), not(0xffffffffffffffffffffffffffffffffffffffff)), payer))
+                    }
                     if iszero(call(gas(), executor, callvalue(), 0x80, add(size, 0x24), 0x00, 0x00)) { bubble() }
                 }
 

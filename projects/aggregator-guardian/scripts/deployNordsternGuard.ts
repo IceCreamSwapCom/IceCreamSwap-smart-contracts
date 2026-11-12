@@ -9,22 +9,25 @@ import { getChainConfig } from "@icecreamswap/common";
 import { existsSync, mkdirSync, writeFileSync } from "fs";
 
 const DEPLOYMENT_PROXY = "0x4e59b44847b379578588920cA78FbF26c0B4956C"; // https://github.com/Arachnid/deterministic-deployment-proxy
-// Mined so that the addresses start with four zero bytes (cheaper wherever a wrapper names the
-// Guard in calldata). A salt belongs to one bytecode: the same salts are in
-// AggregatorExecutorContracts/scripts/deploy-guard.js, which says how to mine new ones.
-const SALTS: Record<string, string> = {
-  NordsternGuard: "0x278c001666d6c0b886cf50c73881f2e0251c0c52fd5cdcc81080cb5a7bfbdf25", // 0x00000000d77978b8956d65aEcCE700E42511b574
-  NordsternGuardLegacy: "0x5b8943c431ac02146241c8934103ad338f35989a3751ce2ab02151a972cb7679", // 0x000000002c82202dDFcA78427C2af973B70b0802
+// TO DO BEFORE THE FIRST DEPLOYMENT: mine the salts for addresses that start with zero bytes
+// (cheaper wherever a wrapper names the Guard in calldata) and put them here and in
+// AggregatorExecutorContracts/scripts/deploy-guard.js, which says how. A salt belongs to one
+// bytecode. Until then the salt is zero and this script deploys only with UNMINED_SALT=1.
+const SALTS: Record<string, string | null> = {
+  NordsternGuard: null,
+  NordsternGuardLegacy: null,
 };
+const ZERO_SALT = "0x" + "00".repeat(32);
 
 async function main() {
   const { chainName } = await getChainConfig();
   const name = process.env.LEGACY ? "NordsternGuardLegacy" : "NordsternGuard";
   const artifact = await artifacts.readArtifact(name);
-  const SALT = SALTS[name];
+  const SALT = SALTS[name] ?? ZERO_SALT;
   const address = ethers.getCreate2Address(DEPLOYMENT_PROXY, SALT, ethers.keccak256(artifact.bytecode));
   console.log(`${name} on ${chainName}: ${address}`);
-  if (!address.startsWith("0x00000000")) throw new Error("the Guard's bytecode is not the one its salt was mined for: sources or compiler settings differ from AggregatorExecutorContracts");
+  if (SALTS[name] && !address.startsWith("0x00000000")) throw new Error("the Guard's bytecode is not the one its salt was mined for: sources or compiler settings differ from AggregatorExecutorContracts");
+  if (!SALTS[name] && !process.env.DRY_RUN && !process.env.UNMINED_SALT) throw new Error("the Guard's salt is not mined yet (see the top of this script): mine it, or set UNMINED_SALT=1 to deploy at this address anyway");
 
   const existing = await ethers.provider.getCode(address);
   if (existing !== "0x") {
