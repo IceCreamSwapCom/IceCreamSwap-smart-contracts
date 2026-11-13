@@ -17,7 +17,8 @@ The calldata layout, funding modes, trade log and security invariants are docume
 - **0x AllowanceHolder.** `AllowanceHolder.exec(operator, token, amount, target = Guard, data)` works with the executor or the Guard as operator, so a meta aggregator whose users approved AllowanceHolder can call the Guard without wrapping it in a settler.
 - **Lazy funding.** The executor may pull the input from the payer while it runs, up to the swap's amount, through `transferFrom(token, owner, recipient, amount)` (AllowanceHolder's signature). A Uniswap V3 pool is then paid from the user inside its callback, without the input passing through the executor.
 - **A patchable amount.** `amountIn` is a full word at calldata offset 4.
-- **Less gas.** Written in assembly; the output check can be waived by a caller that checks it itself. A swap logs one word without a topic, `(id << 128) | uint128(amountOut)`, where the id is the 8 byte tag from the calldata: the volume tracker finds the rest of the swap in the aggregator's request by that id.
+- **Less gas.** Written in assembly; the output check can be waived by a caller that checks it itself. A swap logs `Trade(uint256)` with one word, `(id << 128) | uint128(amountOut)`, where the id is the 4 byte tag from the calldata: the volume tracker finds the rest of the swap in the aggregator's request by that id and the time of the swap.
+- **A name.** A swap is `NordsternFinance(uint256)`, which is what wallets and explorers show; `swap(uint256)` is the same call under a generic name.
 
 It is developed and tested in [AggregatorExecutorContracts](https://github.com/IceCreamSwapCom/AggregatorExecutorContracts) (`contracts/guard`, `test/guard-security.js`), because its tests need the executors, and mirrored here with that repository's `scripts/sync-guard.js`. The gas measurements against the live Guard and against 0x are in that repository's README.
 
