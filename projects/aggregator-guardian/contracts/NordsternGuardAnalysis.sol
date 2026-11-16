@@ -5,7 +5,7 @@ pragma solidity 0.8.26;
 
 /// @title NordsternGuardAnalysis
 /// @notice NordsternGuard for simulation, never deployed: put this code at the Guard's
-///         address with an eth_call state override and swap() returns three words,
+///         address with an eth_call state override and the swap returns three words,
 ///         (amountOut, gas used by the swap, block number), instead of amountOut alone.
 ///
 /// @notice The one contract users and integrators approve and call. It moves the caller's input
@@ -31,32 +31,33 @@ pragma solidity 0.8.26;
 ///     can replace it (a second swap under the same key reverts), and without an open limit
 ///     transferFrom() moves nothing, not even a zero amount.
 ///
-/// A swap is a call of NordsternFinance(uint256) or of swap(uint256): two names for the same
-/// thing, the first one so that wallets and explorers show whose contract this is. Its calldata,
-/// packed:
+/// A swap is a call of NordsternFinance(). The function takes no ABI arguments: everything
+/// after the selector is packed, at fixed offsets.
 ///
 ///   offset  size  field
 ///   0       4     selector
-///   4       32    amountIn. A full word at a fixed offset so wrappers can patch the real amount
-///                 in (0x Settler's BASIC `offset`). Ignored for native input: msg.value is used.
-///   36      16    minAmountOut. 0 skips the Guard's output check (for callers that check it
-///                 themselves, like a Settler); amountOut is then what the executor reports.
-///   52      1     flags, see FLAG_*
-///   53      4     id of the quote this swap executes. It only goes into the log, where the
+///   4       16    amountIn. Ignored for native input: msg.value is used.
+///   20      16    minAmountOut. 0 skips the Guard's output check (for callers that check it
+///                 themselves); amountOut is then what the executor reports.
+///   36      1     flags, see FLAG_*
+///   37      4     id of the quote this swap executes. It only goes into the log, where the
 ///                 volume tracker uses it, together with the time of the swap, to find the
 ///                 request with everything else about the swap. It does not have to be unique
 ///                 for ever, only among the quotes that can be executed at the same time.
-///   57      20    executor
-///   77      4     deadline (unix seconds), only when FLAG_DEADLINE is set
-///   then    2     payer offset, only when FLAG_PAYER is set: see below
-///   then          executor payload, forwarded verbatim. It starts with the executor's address
-///                 table, whose first entries the Guard reads too:
-///                   count(1) | recipient | tokenOut | tokenIn | firstReceiver | ...
-///                 A token of address(0) is the native coin. firstReceiver is only read in push
-///                 mode.
+///   41      20    executor
+///   61      4     deadline (unix seconds), 0 for none
+///   65      2     payer offset, 0 for none: see below
+///   67      1     the executor's, not read here
+///   68      20    recipient
+///   88      20    tokenOut
+///   108     20    tokenIn
+///   128     20    firstReceiver, only read in push mode
+///   148           the executor's, not read here
 ///
-/// The executor is called with `execute(uint256)`'s selector, the effective amountIn as one word,
-/// then the payload.
+/// A token of address(0) is the native coin. Everything from offset 67 on is the executor's
+/// data: it is handed to the executor as it is, behind `execute(uint256)`'s selector and the
+/// effective amountIn as one word. What the executor makes of it is the executor's business; the
+/// Guard only requires that the four addresses it acts on stand where the table above has them.
 ///
 /// Funding modes (flags bits 0-1):
 ///   0  none   the Guard moves nothing: native input, an executor that was given its own
@@ -67,16 +68,16 @@ pragma solidity 0.8.26;
 ///             transferFrom(token, owner, recipient, amount) on the Guard. Same signature as 0x
 ///             AllowanceHolder, so the executor uses one code path for both. This is what lets a
 ///             Uniswap V3 style pool be paid inside its callback, straight from the user.
-/// FLAG_PAYER: a route that lets a pool take its input from the payer has to name the payer to
-/// the executor, and whoever built the calldata may not know who will call. With this flag the
-/// Guard writes the payer's address over the 20 bytes at the given offset of the payload it hands
-/// to the executor (an address table entry the builder left empty), so the same calldata works
-/// for any caller. The Guard itself reads the payload as it was sent.
+/// Payer offset: a route that lets a pool take its input from the payer has to name the payer to
+/// the executor, and whoever built the calldata may not know who will call. With an offset that
+/// is not 0 the Guard writes the payer's address over the 20 bytes at that offset of the data it
+/// hands to the executor (counted from calldata offset 67; a place the builder left empty), so
+/// the same calldata works for any caller. The Guard itself reads the calldata as it was sent.
 /// FLAG_FORWARDER: the caller is an AllowanceHolder style forwarder (ERC-2771: the real sender is
 /// the last 20 bytes of calldata) that was given the Guard as operator. The payer is that sender
 /// and tokens move through `msg.sender.transferFrom(token, owner, recipient, amount)`.
 contract NordsternGuardAnalysis {
-    /// @dev A swap logs `Trade(uint256 idAndAmountOut)`: the event's topic and one word,
+    /// @dev Every swap logs `NordsternSwap(uint256 idAndAmountOut)`: the event's topic and one word,
     ///        zero(12) | id(4) | amountOut(16)       i.e. (id << 128) | uint128(amountOut)
     ///      amountOut is the measured balance change of the recipient, or, when minAmountOut was
     ///      0, the figure the executor reported (unverified). An amount above uint128 is
@@ -89,16 +90,12 @@ contract NordsternGuardAnalysis {
 
     uint256 private constant FLAG_FUNDING_MASK = 0x03; // 1 = push, 2 = lazy
     uint256 private constant FLAG_FORWARDER = 0x04;
-    uint256 private constant FLAG_DEADLINE = 0x08;
-    uint256 private constant FLAG_NO_EVENT = 0x10;
-    uint256 private constant FLAG_PAYER = 0x20;
 
-    uint256 private constant SEL_NORDSTERN_FINANCE = 0xa44efe9e; // NordsternFinance(uint256)
-    uint256 private constant SEL_SWAP = 0x94b918de; // swap(uint256)
+    uint256 private constant SEL_NORDSTERN_FINANCE = 0xcbbed008; // NordsternFinance()
     uint256 private constant SEL_TRANSFER_FROM_4 = 0x15dacbea; // transferFrom(address,address,address,uint256), as on AllowanceHolder
     uint256 private constant SEL_EXECUTE = 0xfe0d94c1; // execute(uint256), the executor's entry point
 
-    uint256 private constant TOPIC_TRADE = 0x6badf30381ff2dc53789e35cf0a804727de8b0f5a08600e8c78d903a42e7efd1; // Trade(uint256)
+    uint256 private constant TOPIC_SWAP = 0x1b7e9e6f247f96c7bfe5c3613305ed3b4daf55be30452aefad282760180ecff2; // NordsternSwap(uint256)
 
     // A stored spending limit: the amount left in the low 254 bits and two marks above it.
     // LIMIT_OPEN is set for as long as the swap runs, so an open limit is never a zero word, even
@@ -158,8 +155,7 @@ contract NordsternGuardAnalysis {
 
             let selector := shr(224, calldataload(0))
 
-            // NordsternFinance(uint256), the name the quotes use, is found with one comparison;
-            // then the executor's transferFrom; then the swap's other name.
+            // The swap is found with one comparison; then the executor's transferFrom.
             if iszero(eq(selector, SEL_NORDSTERN_FINANCE)) {
                 // -----------------------------------------------------------------------------
                 // transferFrom(token, owner, recipient, amount): the executor spending its limit
@@ -193,30 +189,31 @@ contract NordsternGuardAnalysis {
                 // Anything else, balanceOf(address) included, reverts with one byte of return
                 // data: the cheapest way through AllowanceHolder's check that its target is not
                 // an ERC20.
-                if iszero(eq(selector, SEL_SWAP)) { revert(0x00, 0x01) }
+                revert(0x00, 0x01)
             }
 
             // ---------------------------------------------------------------------------------
             // swap
             // ---------------------------------------------------------------------------------
-            let amountIn := calldataload(4)
-            let head := calldataload(36) // minAmountOut(16) | flags(1) | id(4) | ...
-            let minOut := shr(128, head)
-            let flags := byte(16, head)
-            let executor := shr(96, calldataload(57))
-            let payload := 77
-            if and(flags, FLAG_DEADLINE) {
-                if gt(timestamp(), shr(224, calldataload(77))) {
-                    mstore(0x00, 0x203d82d800000000000000000000000000000000000000000000000000000000) // Expired()
-                    revert(0x00, 0x04)
+            let amountIn := calldataload(4) // amountIn(16) | minAmountOut(16)
+            let minOut := and(amountIn, 0xffffffffffffffffffffffffffffffff)
+            amountIn := shr(128, amountIn)
+            // flags(1) | id(4) | executor(20) | deadline(4) | payer offset(2) | 1 byte of the executor's
+            let head := calldataload(36)
+            let flags := byte(0, head)
+            let executor := and(shr(56, head), 0xffffffffffffffffffffffffffffffffffffffff)
+            {
+                let deadline := and(shr(24, head), 0xffffffff)
+                if deadline {
+                    if gt(timestamp(), deadline) {
+                        mstore(0x00, 0x203d82d800000000000000000000000000000000000000000000000000000000) // Expired()
+                        revert(0x00, 0x04)
+                    }
                 }
-                payload := 81
             }
-            // the two bytes of the payer offset, when there are any
-            payload := add(payload, shr(4, and(flags, FLAG_PAYER)))
-            let recipient := shr(96, calldataload(add(payload, 1)))
-            let tokenOut := shr(96, calldataload(add(payload, 21)))
-            let tokenIn := shr(96, calldataload(add(payload, 41)))
+            let recipient := shr(96, calldataload(68))
+            let tokenOut := shr(96, calldataload(88))
+            let tokenIn := shr(96, calldataload(108))
 
             // The payer: the caller, or the sender an AllowanceHolder style forwarder appended.
             let payer := caller()
@@ -229,7 +226,7 @@ contract NordsternGuardAnalysis {
                 switch and(flags, FLAG_FUNDING_MASK)
                 case 1 {
                     // push
-                    let firstReceiver := shr(96, calldataload(add(payload, 61)))
+                    let firstReceiver := shr(96, calldataload(128))
                     switch and(flags, FLAG_FORWARDER)
                     case 0 { erc20TransferFrom(tokenIn, payer, firstReceiver, amountIn) }
                     default { forwarderTransferFrom(caller(), tokenIn, payer, firstReceiver, amountIn) }
@@ -245,7 +242,6 @@ contract NordsternGuardAnalysis {
                         mstore(0x00, 0xa2727dd900000000000000000000000000000000000000000000000000000000) // LimitInUse()
                         revert(0x00, 0x04)
                     }
-                    amountIn := and(amountIn, LIMIT_MASK)
                     switch and(flags, FLAG_FORWARDER)
                     case 0 { tstore(slot, or(amountIn, LIMIT_OPEN)) }
                     default {
@@ -258,16 +254,18 @@ contract NordsternGuardAnalysis {
             let balanceBefore := 0
             if minOut { balanceBefore := balanceOf(tokenOut, recipient) }
 
-            // executor.execute(amountIn) ++ payload. The selector is ours, not the caller's.
+            // executor.execute(amountIn) ++ the executor's data. The selector is ours, not the
+            // caller's.
             {
-                let size := sub(calldatasize(), payload)
+                let size := sub(calldatasize(), 67)
                 mstore(0x80, shl(224, SEL_EXECUTE))
                 mstore(0x84, amountIn)
-                calldatacopy(0xa4, payload, size)
-                if and(flags, FLAG_PAYER) {
-                    // The word that ends with the 20 bytes at the payload's offset: keep its
-                    // first 12 bytes, which belong to whatever comes before.
-                    let at := add(0x98, shr(240, calldataload(sub(payload, 2))))
+                calldatacopy(0xa4, 67, size)
+                let payerOffset := and(shr(8, head), 0xffff)
+                if payerOffset {
+                    // The word that ends with the 20 bytes at that offset: keep its first 12
+                    // bytes, which belong to whatever comes before.
+                    let at := add(0x98, payerOffset)
                     mstore(at, or(and(mload(at), not(0xffffffffffffffffffffffffffffffffffffffff)), payer))
                 }
                 if iszero(call(gas(), executor, callvalue(), 0x80, add(size, 0x24), 0x00, 0x00)) { bubble() }
@@ -302,11 +300,9 @@ contract NordsternGuardAnalysis {
                 }
             }
 
-            if iszero(and(flags, FLAG_NO_EVENT)) {
-                // Trade((id << 128) | uint128(amountOut))
-                mstore(0x00, or(shl(128, and(shr(88, head), 0xffffffff)), and(amountOut, 0xffffffffffffffffffffffffffffffff)))
-                log1(0x00, 0x20, TOPIC_TRADE)
-            }
+            // NordsternSwap((id << 128) | uint128(amountOut)), on every swap
+            mstore(0x00, or(shl(128, and(shr(216, head), 0xffffffff)), and(amountOut, 0xffffffffffffffffffffffffffffffff)))
+            log1(0x00, 0x20, TOPIC_SWAP)
 
             mstore(0x00, amountOut)
             mstore(0x20, sub(gasAtStart, gas()))
