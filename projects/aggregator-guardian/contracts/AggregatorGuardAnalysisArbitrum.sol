@@ -31,7 +31,8 @@ contract AggregatorGuardAnalysisArbitrum {
     fallback() external payable { } // optional, add for remix to allow low level interactions
 
     // takes packed calldata
-    function IceCreamSwap() external payable returns (uint256, uint256, uint256) {
+    // returns the output, the gas used, the block number and the gas used before the executor was called
+    function IceCreamSwap() external payable returns (uint256, uint256, uint256, uint256) {
         uint256 startGas = gasleft();
         uint16 id;
         IAggregatorExecutor executor;
@@ -66,6 +67,9 @@ contract AggregatorGuardAnalysisArbitrum {
 
         uint256 balanceBefore = (address(tokenOut) == ETH) ? recipient.balance : tokenOut.balanceOf(recipient);
 
+        // what the Guard used so far: a gas floor inside the executor's program counts from there
+        uint256 gasBeforeExecutor = startGas - gasleft();
+
         executor.executeSwap{value: msg.value}(msg.data[26:]);
 
         uint256 amountOut = ((address(tokenOut) == ETH) ? recipient.balance : tokenOut.balanceOf(recipient)) - balanceBefore;
@@ -83,6 +87,6 @@ contract AggregatorGuardAnalysisArbitrum {
             minAmountOut
         );
 
-        return (amountOut, startGas - gasleft(), ArbSys(address(100)).arbBlockNumber());
+        return (amountOut, startGas - gasleft(), ArbSys(address(100)).arbBlockNumber(), gasBeforeExecutor);
     }
 }
