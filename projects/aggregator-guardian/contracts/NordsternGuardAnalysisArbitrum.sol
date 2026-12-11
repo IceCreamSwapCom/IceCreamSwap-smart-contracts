@@ -5,19 +5,26 @@ pragma solidity 0.8.26;
 
 /// @title NordsternGuardAnalysisArbitrum
 /// @notice NordsternGuard for simulation, never deployed: put this code at the Guard's
-///         address with an eth_call state override and the swap returns three words,
-///         (amountOut, gas used by the swap, block number), instead of amountOut alone.
+///         address with an eth_call state override and the swap returns four words,
+///         (amountOut, gas used by the swap, block number, gas used before the executor
+///         was called), instead of amountOut alone. A gas floor inside the executor's
+///         stream counts from the last of them.
 ///         The block number is ArbSys.arbBlockNumber(): on Arbitrum the NUMBER opcode is
 ///         the L1 block.
 ///
-/// @notice The one contract users and integrators approve and call. It moves the payer's input
-///         token, runs an executor, and then requires that the recipient received the promised
-///         output. The executor is named by the caller and is never trusted: the Guard holds no
-///         funds, gives the executor nothing but a spending limit on this one swap's input, and
-///         reverts the whole transaction when the output check fails.
+/// @notice The one contract users approve and call. It moves the payer's input token, runs an
+///         executor, and then requires that the recipient received the promised output. The
+///         executor is named by the caller and is never trusted: the Guard holds no funds, gives
+///         the executor nothing but a spending limit on this one swap's input, and reverts the
+///         whole transaction when the output check fails.
 ///
 /// This contract is final: no owner, no storage, no upgrade path, no chain-specific constant, so
 /// the same bytecode can sit at the same address on every chain.
+///
+/// This is the default Guard: the payer is always the caller, and tokens only ever move through
+/// the token's own transferFrom. What a single integrator needs beyond that (a caller that
+/// forwards for its users, such as 0x AllowanceHolder) is not in here: it is in
+/// NordsternIntegrationGuard, a contract of its own that integrator's users approve instead.
 ///
 /// A swap is a call of NordsternFinance(). It takes no ABI arguments: everything after the
 /// selector is packed, at fixed offsets.
@@ -49,11 +56,6 @@ pragma solidity 0.8.26;
 /// What it makes of the bytes is its own business; the Guard only requires the addresses it
 /// acts on where the table above has them.
 ///
-/// The payer is the caller. With FLAG_FORWARDER the caller is an allowance holder (0x
-/// AllowanceHolder, called as `exec(operator = Guard, token, amount, target = Guard, data)`):
-/// the payer is the sender it appended to the calldata (ERC-2771), and tokens move through
-/// `caller.transferFrom(token, payer, to, amount)`.
-///
 /// The input reaches the route in one of two ways:
 ///   push  (default)    amountIn goes from the payer to firstReceiver before the executor runs:
 ///                      a pool that takes prepaid input, or the executor.
@@ -61,13 +63,16 @@ pragma solidity 0.8.26;
 ///                      calling pull(to, amount). This is what lets a pool that is paid inside its
 ///                      callback (Uniswap V3), or a pool manager, be paid straight by the payer.
 ///
+/// VERSION() returns 2. Whoever builds calldata reads it to tell this Guard from the
+/// AggregatorGuard before it (IceCreamSwap(), ABI encoded header), which has no such function and
+/// answers the call with nothing.
+///
 /// What the Guard guarantees, whatever the executor does (test/guard-security.js):
 ///  1. A payer's tokens only move inside a swap that payer started, only that swap's tokenIn,
 ///     and at most amountIn of it in total.
 ///  2. The recipient's tokenOut balance grows by at least minAmountOut, or everything reverts.
-///  3. The Guard calls nothing but: the token's transferFrom or the calling forwarder's
-///     transferFrom (a call back to the caller gives an attacker nothing), balanceOf, and the
-///     executor with a selector the Guard fixes, never caller-controlled bytes.
+///  3. The Guard calls nothing but: the token's transferFrom, balanceOf, and the executor with a
+///     selector the Guard fixes, never caller-controlled bytes.
 ///  4. The executor's limit lives in transient storage under the executor's address. It cannot
 ///     be replaced while it is open (a second pull mode swap with the same executor reverts) and
 ///     it is gone when the swap returns.
@@ -80,56 +85,46 @@ contract NordsternGuardAnalysisArbitrum {
     error InsufficientAllowance();
     error LimitInUse();
 
+    uint256 private constant GUARD_VERSION = 2;
+
     uint256 private constant FLAG_PULL = 1 << 248; // flags are the first byte of the header word
-    uint256 private constant FLAG_FORWARDER = 2 << 248;
+    // 2 << 248 is NordsternIntegrationGuard's forwarder flag: not read here
     uint256 private constant FLAG_RECIPIENT = 4 << 248;
 
     uint256 private constant SEL_NORDSTERN_FINANCE = 0xcbbed008; // NordsternFinance()
     uint256 private constant SEL_PULL = 0xf2d5d56b; // pull(address,uint256)
+    uint256 private constant SEL_VERSION = 0xffa1ad74; // VERSION()
 
     uint256 private constant TOPIC_SWAP = 0x1b7e9e6f247f96c7bfe5c3613305ed3b4daf55be30452aefad282760180ecff2; // NordsternSwap(uint256)
 
     // An executor's limit, in the transient slot of the executor's address: what is left of
-    // amountIn in the low bits and two marks above it. LIMIT_OPEN is set for as long as the swap
-    // runs, so an open limit is never a zero word, even when it is spent. The swap's tokenIn,
-    // payer and (with VIA_FORWARDER) forwarder are in the slots next to it.
+    // amountIn in the low bits and a mark above it. LIMIT_OPEN is set for as long as the swap
+    // runs, so an open limit is never a zero word, even when it is spent. The swap's tokenIn and
+    // payer are in the slots next to it.
     uint256 private constant LIMIT_OPEN = 1 << 255;
-    uint256 private constant VIA_FORWARDER = 1 << 254;
-    uint256 private constant LIMIT_MASK = (1 << 254) - 1;
+    uint256 private constant LIMIT_MASK = (1 << 255) - 1;
     uint256 private constant SLOT_TOKEN = 1 << 160;
     uint256 private constant SLOT_PAYER = 2 << 160;
-    uint256 private constant SLOT_FORWARDER = 3 << 160;
 
     // Everything runs in the fallback: the calldata is packed, not ABI encoded, and Solidity's
     // own dispatch would only add steps. INordsternGuard has the typed signatures.
     fallback() external payable {
         assembly {
             let gasAtStart := gas()
+            let gasBeforeExecutor := 0
             function bubble() {
                 returndatacopy(0x00, 0x00, returndatasize())
                 revert(0x00, returndatasize())
             }
-            // Moves the payer's tokens: token.transferFrom(payer, to, amount), or through the
-            // forwarder that called the swap, forwarder.transferFrom(token, payer, to, amount).
-            // The return value is not checked: a token that returns false leaves the route
-            // unpaid, and the swap fails there or at the output check.
-            function move(forwarder, token, payer, to, amount) {
-                switch forwarder
-                case 0 {
-                    mstore(0x00, 0x23b872dd00000000000000000000000000000000000000000000000000000000)
-                    mstore(0x04, payer)
-                    mstore(0x24, to)
-                    mstore(0x44, amount)
-                    if iszero(call(gas(), token, 0, 0x00, 0x64, 0x00, 0x00)) { bubble() }
-                }
-                default {
-                    mstore(0x00, 0x15dacbea00000000000000000000000000000000000000000000000000000000)
-                    mstore(0x04, token)
-                    mstore(0x24, payer)
-                    mstore(0x44, to)
-                    mstore(0x64, amount)
-                    if iszero(call(gas(), forwarder, 0, 0x00, 0x84, 0x00, 0x00)) { bubble() }
-                }
+            // Moves the payer's tokens: token.transferFrom(payer, to, amount). The return value is
+            // not checked: a token that returns false leaves the route unpaid, and the swap fails
+            // there or at the output check.
+            function move(token, payer, to, amount) {
+                mstore(0x00, 0x23b872dd00000000000000000000000000000000000000000000000000000000)
+                mstore(0x04, payer)
+                mstore(0x24, to)
+                mstore(0x44, amount)
+                if iszero(call(gas(), token, 0, 0x00, 0x64, 0x00, 0x00)) { bubble() }
             }
             function balanceOf(token, account) -> bal {
                 switch token
@@ -160,16 +155,17 @@ contract NordsternGuardAnalysisArbitrum {
                         revert(0x00, 0x04)
                     }
                     tstore(slot, sub(limit, amount))
-                    let forwarder := 0
-                    if and(limit, VIA_FORWARDER) { forwarder := tload(or(slot, SLOT_FORWARDER)) }
-                    move(forwarder, tload(or(slot, SLOT_TOKEN)), tload(or(slot, SLOT_PAYER)), calldataload(0x04), amount)
+                    move(tload(or(slot, SLOT_TOKEN)), tload(or(slot, SLOT_PAYER)), calldataload(0x04), amount)
                     return(0x00, 0x00)
                 }
 
-                // Anything else, balanceOf(address) included, reverts with one byte of return
-                // data: the cheapest way through AllowanceHolder's check that its target is not
-                // an ERC20.
-                revert(0x00, 0x01)
+                if eq(selector, SEL_VERSION) {
+                    mstore(0x00, GUARD_VERSION)
+                    return(0x00, 0x20)
+                }
+
+                // Anything else, a plain transfer of native coin included.
+                revert(0x00, 0x00)
             }
 
             // ---------------------------------------------------------------------------------
@@ -186,23 +182,15 @@ contract NordsternGuardAnalysisArbitrum {
             let tokenOut := shr(96, calldataload(add(at, 20)))
             at := add(at, 40) // the recipient's place in the table
 
-            // The payer: the caller, or the sender a forwarder appended.
-            let payer := caller()
-            let forwarder := 0
-            if and(head, FLAG_FORWARDER) {
-                forwarder := caller()
-                payer := shr(96, calldataload(sub(calldatasize(), 20)))
-            }
-
-            // The recipient: the payer, unless the calldata names another.
-            let recipient := payer
+            // The recipient: the payer, who is the caller, unless the calldata names another.
+            let recipient := caller()
             if and(head, FLAG_RECIPIENT) { recipient := shr(96, calldataload(at)) }
 
             // pull mode: the executor's limit is open while it runs
             let pulls := mul(iszero(iszero(tokenIn)), and(head, FLAG_PULL))
             if tokenIn {
                 switch pulls
-                case 0 { move(forwarder, tokenIn, payer, shr(96, calldataload(62)), amountIn) }
+                case 0 { move(tokenIn, caller(), shr(96, calldataload(62)), amountIn) }
                 default {
                     // A limit of this executor is open: a swap further up is running with it.
                     // Writing over that limit, and closing it when this swap returns, would
@@ -212,13 +200,8 @@ contract NordsternGuardAnalysisArbitrum {
                         revert(0x00, 0x04)
                     }
                     tstore(or(executor, SLOT_TOKEN), tokenIn)
-                    tstore(or(executor, SLOT_PAYER), payer)
-                    switch forwarder
-                    case 0 { tstore(executor, or(amountIn, LIMIT_OPEN)) }
-                    default {
-                        tstore(or(executor, SLOT_FORWARDER), forwarder)
-                        tstore(executor, or(amountIn, or(LIMIT_OPEN, VIA_FORWARDER)))
-                    }
+                    tstore(or(executor, SLOT_PAYER), caller())
+                    tstore(executor, or(amountIn, LIMIT_OPEN))
                 }
             }
 
@@ -234,11 +217,12 @@ contract NordsternGuardAnalysisArbitrum {
                     // the payer takes the recipient's place in the table
                     let before := sub(at, 29)
                     calldatacopy(0x84, 29, before)
-                    mstore(add(0x84, before), shl(96, payer))
+                    mstore(add(0x84, before), shl(96, caller()))
                     calldatacopy(add(0x98, before), at, sub(calldatasize(), at))
                     size := add(size, 20)
                 }
                 default { calldatacopy(0x84, 29, size) }
+                gasBeforeExecutor := sub(gasAtStart, gas())
                 if iszero(call(gas(), executor, callvalue(), 0x80, add(size, 0x04), 0x00, 0x00)) { bubble() }
             }
 
@@ -266,7 +250,8 @@ contract NordsternGuardAnalysisArbitrum {
             mstore(0x20, sub(gasAtStart, gas()))
             mstore(0x40, 0xa3b1b31d00000000000000000000000000000000000000000000000000000000) // ArbSys.arbBlockNumber()
             if iszero(staticcall(gas(), 0x64, 0x40, 0x04, 0x40, 0x20)) { bubble() }
-            return(0x00, 0x60)
+            mstore(0x60, gasBeforeExecutor)
+            return(0x00, 0x80)
         }
     }
 }

@@ -3,6 +3,8 @@
 //
 //   npx hardhat run scripts/deployNordsternGuard.ts --network <chain>
 //   LEGACY=1 ...   NordsternGuardLegacy, for chains without transient storage (EIP-1153) or PUSH0
+//   INTEGRATION=1 ...  NordsternIntegrationGuard, the Guard of integrators that forward for their
+//                      users (0x AllowanceHolder); deployed only where an integrator uses it
 //   DRY_RUN=1 ...  print the address and the estimate, send nothing
 import { ethers, artifacts } from "hardhat";
 import { getChainConfig } from "@icecreamswap/common";
@@ -16,12 +18,14 @@ const DEPLOYMENT_PROXY = "0x4e59b44847b379578588920cA78FbF26c0B4956C"; // https:
 const SALTS: Record<string, string | null> = {
   NordsternGuard: null,
   NordsternGuardLegacy: null,
+  NordsternIntegrationGuard: null,
 };
 const ZERO_SALT = "0x" + "00".repeat(32);
 
 async function main() {
   const { chainName } = await getChainConfig();
-  const name = process.env.LEGACY ? "NordsternGuardLegacy" : "NordsternGuard";
+  if (process.env.LEGACY && process.env.INTEGRATION) throw new Error("there is no legacy variant of the NordsternIntegrationGuard");
+  const name = process.env.INTEGRATION ? "NordsternIntegrationGuard" : process.env.LEGACY ? "NordsternGuardLegacy" : "NordsternGuard";
   const artifact = await artifacts.readArtifact(name);
   const SALT = SALTS[name] ?? ZERO_SALT;
   const address = ethers.getCreate2Address(DEPLOYMENT_PROXY, SALT, ethers.keccak256(artifact.bytecode));
@@ -49,7 +53,8 @@ async function main() {
   }
 
   if (!existsSync("./deployments")) mkdirSync("./deployments");
-  writeFileSync(`./deployments/${chainName}_nordstern_guard.json`, JSON.stringify({ guard: address, contract: name }, null, 2));
+  const file = process.env.INTEGRATION ? "nordstern_integration_guard" : "nordstern_guard";
+  writeFileSync(`./deployments/${chainName}_${file}.json`, JSON.stringify({ guard: address, contract: name }, null, 2));
 }
 
 main().catch((error) => {

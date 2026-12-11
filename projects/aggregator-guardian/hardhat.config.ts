@@ -18,6 +18,7 @@ const guard = (evmVersion: string) => ({
 
 (config.solidity as any).overrides = {
   "contracts/NordsternGuard.sol": guard("cancun"),
+  "contracts/NordsternIntegrationGuard.sol": guard("cancun"),
   "contracts/NordsternGuardAnalysis.sol": guard("cancun"),
   "contracts/NordsternGuardAnalysisArbitrum.sol": guard("cancun"),
   // chains without transient storage (EIP-1153) or PUSH0

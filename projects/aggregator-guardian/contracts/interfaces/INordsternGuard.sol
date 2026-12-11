@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.0;
 
-/// @notice Typed view of the NordsternGuard for explorers, ABI tooling and integrators. The Guard
+/// @notice Typed view of the NordsternGuard (and of NordsternIntegrationGuard, which adds a flag
+///         and no function) for explorers, ABI tooling and integrators. The Guard
 ///         itself answers in its fallback and reads a swap's calldata packed, as laid out in
 ///         NordsternGuard.sol: the swap takes no ABI arguments, everything after its selector is
 ///         packed bytes that an ABI encoder cannot produce. Build the calldata with the calldata
@@ -15,6 +16,10 @@ interface INordsternGuard {
     ///         executor of a swap that runs in pull mode can call this, for up to that swap's
     ///         amountIn in total.
     function pull(address to, uint256 amount) external;
+
+    /// @notice 2. The AggregatorGuard before this one has no such function and answers the call
+    ///         with nothing, which is how a calldata builder tells the two apart.
+    function VERSION() external view returns (uint256);
 
     /// @notice Logged once per swap: (id << 128) | uint128(amountOut). The id is the 4 byte tag
     ///         from the calldata. Everything else about the swap is known to whoever built it.
